@@ -139,22 +139,29 @@ class Session:
         interval = getattr(lamp, 'min_update_interval', None)
         self.interval = max(0., interval.total_seconds()) if interval is not None else 0.
 
-    def check(self):
+    def available(self):
+        """An ambient client can wait while a higher priority app owns the lamp."""
         if self._lamp is None:
             raise _Error('Windows 燈控已停止，請重新選取裝置。')
         try:
             if not self._lamp.is_connected:
                 raise _Error(_DISCONNECTED)
-            if not self._lamp.is_enabled or not self._lamp.is_available:
+            if not self._lamp.is_enabled:
                 raise _Error(_UNAVAILABLE)
             if self._lamp.lamp_count < 1:
                 raise _Error('選取的 Windows 裝置沒有可控制的燈珠。')
+            return bool(self._lamp.is_available)
         except _Error:
             self.close()
             raise
         except Exception:
             self.close()
             raise _Error('無法核對 Windows 燈控狀態，請確認系統支援動態光源並重新讀取。') from None
+
+    def check(self):
+        if not self.available():
+            self.close()
+            raise _Error(_UNAVAILABLE)
 
     def write(self, color: str):
         if type(color) is not str or not re.fullmatch(r'#[0-9A-Fa-f]{6}', color):

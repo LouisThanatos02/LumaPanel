@@ -12,13 +12,14 @@ import tempfile
 import time
 from threading import Lock
 import capacity
+import light_identity
 
 ADB = Path(r"C:\Program Files (x86)\horiemtech\J-Center\ADB\adb.exe")
 PORT = 9595
 RESERVE = 820 * 1024 * 1024
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CLOSE = 'CloseDefault.mp4'
-HOME = Path(sys.executable if getattr(sys,'frozen',False) else __file__).resolve().parent
+HOME = light_identity.data_root(Path(sys.executable if getattr(sys,'frozen',False) else __file__).resolve().parent)
 RECEIPTS = HOME / 'panel-cache'
 TRANSFERS = Lock()
 METER_NAME = re.compile(r'lm[0-9a-f]{20}\.(png|mp4)')

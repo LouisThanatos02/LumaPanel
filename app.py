@@ -24,7 +24,7 @@ from monitor import Monitor
 from lighting_ui import LightingDialog
 from light_engine import Controller
 
-VERSION = '1.14'
+VERSION = '1.15'
 
 MINT = '#62e3cb'
 
@@ -165,12 +165,25 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
         self.light_settings={}
         self.lights=Controller(self)
         self.lights.changed.connect(self._lights_changed)
+        self.lights.updated.connect(self._light_status)
         self.light_action=QAction('風扇 RGB…',self)
         self.light_action.setShortcut('Ctrl+Shift+L')
         self.light_action.triggered.connect(self.open_lights)
         self.addAction(self.light_action)
         self.files.menu().addAction(self.light_action)
         self.tray_menu.insertAction(self.tray_browse,self.light_action)
+        self.tray_light_status=QAction('',self)
+        self.tray_light_status.setEnabled(False)
+        self.tray_light_status.setVisible(False)
+        self.tray_menu.insertAction(self.tray_browse,self.tray_light_status)
+        self.tray_brightness=QMenu('燈效亮度',self.tray_menu)
+        for percent in (10,25,50,75,100):
+            action=self.tray_brightness.addAction(f'{percent}%')
+            action.setCheckable(True)
+            action.setData(percent)
+            action.triggered.connect(lambda checked=False,n=percent:self.lights.set_brightness(n))
+        self.tray_menu.insertMenu(self.tray_browse,self.tray_brightness)
+        self.tray_brightness.menuAction().setVisible(False)
         self.lights_stop=QAction('停止連動並釋放燈控',self)
         self.lights_stop.setEnabled(False)
         self.lights_stop.triggered.connect(lambda:self.lights.stop())
@@ -283,11 +296,35 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
 
     def _lights_changed(self):
         active=self.lights.active
-        self.lights_stop.setEnabled(active)
+        running=active and not self.lights.worker.cancel.is_set()
+        self.lights_stop.setEnabled(running)
+        live=running and self.lights.worker.program.backend!='preview'
+        self.tray_brightness.menuAction().setVisible(live and self.lights.worker.program.mode!='off')
+        self.tray_light_status.setVisible(live)
+        if live:
+            for action in self.tray_brightness.actions():
+                action.setChecked(action.data()==self.lights.worker.brightness)
         self.light_button.setText('RGB · 連動中' if active else '風扇 RGB')
+        self._light_status()
         self.light_button.setToolTip(self.lights.message or '風扇 RGB  ·  Ctrl+Shift+L')
         if not active and not self.light_dialog and self.lights.message:
             self.note(self.lights.message,self.lights.error)
+            self.tray_notice(self.lights.message)
+
+    def _light_status(self):
+        if self.lights.active:
+            worker=self.lights.worker
+            if worker.program.backend=='preview':return
+            self.tray_light_status.setText(self.lights.message)
+            self.tray_brightness.setTitle(f'燈效亮度 · {worker.brightness}%')
+            self.light_button.setText('RGB · 等待中' if worker.waiting else 'RGB · 連動中')
+        if self.tray:
+            tip='圓映'
+            if self.active:tip+=' · '+str(self.active)[:54]
+            if self.lights.active:tip+='\n'+self.lights.message
+            if tip!=getattr(self,'_last_tip',None):
+                self._last_tip=tip
+                self.tray.setToolTip(tip)
 
     def show_notes(self):
         dialog=QDialog(self)
@@ -635,7 +672,7 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
             try:
                 editor.remember_all((item.clip,item.view) for item in self.snapshots())
             except OSError:self.note("投放成功，無法儲存本次構圖。",True)
-        if self.tray:self.tray.setToolTip('圓映　·　'+name)
+        self._light_status()
         self.lock(False)
 
     def stop_cast(self):
@@ -653,7 +690,7 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
         if self.shelf_dialog is not None:self.shelf_dialog.set_active(None)
         self.stop.setText('停止並熄屏')
         self.tray_stop.setText('停止並熄屏')
-        if self.tray:self.tray.setToolTip("圓映")
+        self._light_status()
         self.indicator.setText("待投放")
         self.note(message)
         if (self.shelf_dialog is None and not self.monitor.dialog and not self.monitor.pending
@@ -685,6 +722,7 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
 
     def background(self):
         if self.tray:
+            self._light_status()
             self.tray.show()
             self.hide()
         else:self.showMinimized()
@@ -715,10 +753,13 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
             self.note('請等目前操作完成後再關閉。')
             event.ignore()
             return
-        if self.active and self.tray and not self.quitting:
+        linked=(self.lights.active and self.lights.worker.program.background
+                and not self.lights.worker.cancel.is_set())
+        if (self.active or linked) and self.tray and not self.quitting:
             event.ignore()
             self.background()
-            self.tray.showMessage("圓映","仍在投放，按一下圖示可返回，右鍵可停止並離開。")
+            info="燈效仍在背景連動" if linked else "仍在投放"
+            self.tray.showMessage("圓映",info+"，按一下圖示可返回，右鍵可停止並離開。")
             return
         self.write_draft()
         if self.saving_error and not self.testing:
@@ -762,6 +803,9 @@ if __name__=='__main__':
         from windows_lights import _api
         from winrt.windows.foundation.collections import IVector
         import pythoncom, pywintypes
+        import light_identity, light_profiles, light_styles
+        assert light_styles.gradient(light_profiles.clean({})['colors'],0)=='#22CCFF'
+        assert not light_identity.ambient_supported() or light_identity.package_root() is not None
         assert _api().color(255,1,2,3).r==1
         import tempfile
         import time

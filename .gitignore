@@ -4,6 +4,10 @@
 !/*.py
 !/LumaPanel.spec
 !/build.ps1
+!/make-lighting-package.ps1
+!/docs/lighting-manifest.xml
+!/docs/lighting-package.md
+!/docs/styles.png
 !/app.ico
 !/requirements.txt
 !/README.md

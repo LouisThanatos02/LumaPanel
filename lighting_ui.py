@@ -1,6 +1,5 @@
 """Explicit lighting controls. Opening this dialog never starts a device session."""
 from html import escape
-from math import cos, pi
 from time import monotonic
 
 from PySide6.QtCore import Qt, QRectF, QPointF, QTimer, QThread
@@ -11,7 +10,12 @@ from PySide6.QtWidgets import (QColorDialog, QComboBox, QDialog, QFrame, QHBoxLa
 
 import ambient_media
 import light_engine
+import light_identity
+import light_profiles
+import light_styles
+from light_editor import StyleDialog
 import lighting
+import panel
 import rgb_zone
 
 
@@ -75,6 +79,9 @@ class Ring(QWidget):
             self.setToolTip('點一下畫面上的位置取色。')
         self.setFixedSize(216, 216)
         self.phase = 0
+        self.colors = light_styles.DEFAULT_COLORS
+        self.brightness = 100
+        self.floor = 6
         self.mode, self.color, self.speed = 'solid', '#62E3CB', 50
         self.clock = QTimer(self)
         self.clock.setInterval(50)
@@ -86,7 +93,7 @@ class Ring(QWidget):
 
     def set_style(self, mode, color, speed):
         self.mode, self.color, self.speed = mode, color, speed
-        if mode in ('rainbow', 'breathe') and self.isVisible():
+        if mode in ('rainbow', 'breathe', 'gradient') and self.isVisible():
             self.clock.start()
         else:
             self.clock.stop()
@@ -122,8 +129,9 @@ class Ring(QWidget):
         p.drawEllipse(center, 101, 101)
         base = QColor(self.color)
         if self.mode == 'breathe':
-            power = .52 + .48*cos(self.phase*2*pi)
-            base = QColor.fromRgbF(*(n*power for n in base.getRgbF()[:3]))
+            base = QColor(light_styles.breath(self.color, self.phase, self.floor))
+        elif self.mode == 'gradient':
+            base = QColor(lighting.scaled_color(light_styles.gradient(self.colors, self.phase), self.brightness))
         glow = QRadialGradient(center, 108)
         glow.setColorAt(.64, QColor('#101722'))
         shade = base if self.mode != 'rainbow' else QColor('#6c89ce')
@@ -133,7 +141,7 @@ class Ring(QWidget):
         p.drawEllipse(center, 108, 108)
         p.setBrush(Qt.NoBrush)
         for i in range(48):
-            c = QColor.fromHsvF((i/48+self.phase) % 1, .8, 1.) if self.mode == 'rainbow' else base
+            c = QColor.fromHsvF((i/48+self.phase) % 1, .8, self.brightness/100) if self.mode == 'rainbow' else base
             p.setPen(QPen(c, 7, Qt.SolidLine, Qt.RoundCap))
             p.drawArc(QRectF(-91, -91, 182, 182), i*120, 41)
         p.setPen(Qt.NoPen)
@@ -190,6 +198,9 @@ class LightingDialog(QDialog):
         self.sensors = []
         self.backend = 'windows'
         self.saved = saved if saved is not None else {}
+        self.preferences = light_profiles.clean(self.saved.get('look', {}))
+        self.ambient = light_identity.ambient_supported()
+        self.allow_background = dict(self.saved.get('background', {}))
         self.signal_ok = lighting.signal_ready()
         self.zones = []
         self.zoned = False
@@ -197,7 +208,7 @@ class LightingDialog(QDialog):
         self.shade = self.saved.get('color', '#62E3CB')
         self.output = self.shade
         self.valid = True
-        self.resize(796, 550)
+        self.resize(804, 568)
         self.setMinimumWidth(746)
         page = QVBoxLayout(self)
         page.setContentsMargins(22, 18, 22, 18)
@@ -248,10 +259,13 @@ class LightingDialog(QDialog):
             self.chips.append(b)
         swatches.addStretch()
         left.addLayout(swatches)
+        self.personalize = button('個人化與設定檔…', self._customize)
+        self.personalize.setToolTip('三色漸變、溫度色階、呼吸下限、追色飽和度與定時停止')
+        left.addWidget(self.personalize)
         self.editor = QWidget()
         right = QVBoxLayout(self.editor)
         right.setContentsMargins(0,0,0,0)
-        right.setSpacing(9)
+        right.setSpacing(7)
         area.addWidget(self.editor, 1)
         self.sources = QStackedWidget()
         right.addWidget(self.sources)
@@ -294,9 +308,14 @@ class LightingDialog(QDialog):
         top.addWidget(self.scope)
         top.addStretch()
         self.sources.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-        right.addSpacing(3)
         self.effect_hint = label('', 'good')
-        right.addWidget(self.effect_hint)
+        self.background = QPushButton('背景連動')
+        self.background.setAutoDefault(False)
+        self.background.setCheckable(True)
+        self.background.setCursor(Qt.PointingHandCursor)
+        self.background.setStyleSheet('font-size:13px; padding:4px 10px;')
+        self.background.toggled.connect(self._background_changed)
+        right.addLayout(row(self.effect_hint, None, self.background))
         self.styles = {}
         effects = row()
         for key, text in (('solid', '恆亮'), ('breathe', '呼吸'), ('rainbow', '彩虹'), ('off', '熄燈')):
@@ -309,7 +328,7 @@ class LightingDialog(QDialog):
         links = row()
         links.setContentsMargins(0, 0, 0, 0)
         self.follow.setLayout(links)
-        for key in ('media','temperature'):
+        for key in ('gradient','media','temperature'):
             b = button(light_engine.MODES[key], lambda checked=False, k=key:self._mode(k))
             self.styles[key] = b
             b.setCheckable(True)
@@ -327,8 +346,14 @@ class LightingDialog(QDialog):
         self.code.setMaxLength(32)
         self.code.setPlaceholderText('#62E3CB')
         self.pick = button('選擇顏色…', self._pick)
-        form.addLayout(row(label('燈色'), self.code, self.pick))
-        self.speed = self._slider(form, '呼吸速度', self.saved.get('speed', 50), '')
+        self.manual_color = QWidget()
+        color_row = row(label('燈色'), self.code, self.pick)
+        color_row.setContentsMargins(0,0,0,0)
+        self.manual_color.setLayout(color_row)
+        form.addWidget(self.manual_color)
+        self.stripe = button('編輯三色漸變…', self._customize)
+        form.addWidget(self.stripe)
+        self.speed = self._slider(form, '變化速度', self.saved.get('speed', 50), '')
         media = QWidget()
         self.options.addWidget(media)
         form = QVBoxLayout(media)
@@ -350,7 +375,8 @@ class LightingDialog(QDialog):
         line.setStretch(0,1)
         form.addLayout(line)
         self.low, self.high = QSpinBox(), QSpinBox()
-        for edit, name, initial in ((self.low,'低溫',40),(self.high,'高溫',80)):
+        for edit, name, initial in ((self.low,'低溫',self.preferences['low']),
+                                    (self.high,'高溫',self.preferences['high'])):
             edit.setRange(0, 150)
             edit.setSuffix(' °C')
             edit.setAccessibleName(name+'色階')
@@ -358,14 +384,16 @@ class LightingDialog(QDialog):
         gradient = QFrame()
         gradient.setMinimumWidth(46)
         gradient.setFixedHeight(9)
-        gradient.setStyleSheet('border-radius:4px;background:qlineargradient(x1:0,y1:0,x2:1,y2:0,'
-                               'stop:0 #22ccff,stop:0.5 #ffce32,stop:1 #ff4038);')
+        self.gradient = gradient
         line = row(label('低溫'),self.low,gradient,label('高溫'),self.high)
         line.setStretch(2,1)
         form.addLayout(line)
         self.level = self._slider(right, '色彩亮度', self.saved.get('level', 100), '%')
+        self.level.setMinimum(0)
+        self.level.setValue(self.saved.get('level', 100))
         right.addStretch()
-        right.addWidget(label('「僅預覽」只改變左側燈環。所有模式都不調整轉速。', 'caption', True))
+        self.summary = label('', 'caption', True)
+        right.addWidget(self.summary)
         self.notice = label('', 'caption', True)
         self.notice.setMinimumHeight(42)
         self.notice.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -376,7 +404,8 @@ class LightingDialog(QDialog):
         self.trial = button('僅預覽', lambda:self._native_start(True))
         self.halt = button('停止連動', lambda:self.engine.stop())
         self.halt.setObjectName('action')
-        footer = row(self.notice, self.close_button, self.trial, self.apply, self.halt)
+        self.to_tray = button('縮到系統匣', self._to_tray)
+        footer = row(self.notice, self.close_button, self.trial, self.apply, self.to_tray, self.halt)
         footer.setStretch(0, 1)
         page.addLayout(footer)
         self.code.textChanged.connect(self._update)
@@ -389,6 +418,7 @@ class LightingDialog(QDialog):
             field.valueChanged.connect(self._update)
         self.engine.changed.connect(self._running)
         self.engine.updated.connect(self._live)
+        self._palette()
         self._source(self.saved.get('backend', 'windows'))
         self._mode(self.saved.get('mode', 'solid'))
         self._running()
@@ -415,6 +445,70 @@ class LightingDialog(QDialog):
         box.addLayout(row(name, widget, amount))
         return widget
 
+    def _background_changed(self):
+        enabled = self.background.isChecked()
+        if self.backend == 'aura' or self.ambient:
+            self.allow_background[self.backend] = enabled
+            self.background.setText('背景連動 · 開' if enabled else '背景連動 · 關')
+        else:
+            self.background.setText('背景連動 · 需註冊')
+        name = 'Windows 動態光源' if self.backend == 'windows' else 'ASUS Aura'
+        self.effect_hint.setText(name + ('  ·  可縮到系統匣' if enabled else '  ·  僅前景控制'))
+
+    def _to_tray(self):
+        if self.engine.active and self.engine.worker.program.background and getattr(self.parent(), 'tray', None):
+            self.reject()
+            self.parent().background()
+
+    def _palette(self):
+        cold, mid, hot = self.preferences['colors']
+        stops = f'qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 {cold},stop:0.5 {mid},stop:1 {hot})'
+        self.gradient.setStyleSheet(f'border-radius:4px;background:{stops};')
+        self.stripe.setStyleSheet(f'QPushButton {{background:{stops};border:1px solid #597485;}}')
+        self.stripe.setText('')
+        self.stripe.setAccessibleName('編輯三色漸變')
+        self.stripe.setToolTip(f'編輯三色漸變  ·  {cold}  →  {mid}  →  {hot}')
+        self.stripe.setFixedHeight(32)
+
+    def _summary(self):
+        pref = self.preferences
+        timer = f" · {pref['timer']} 分後停止" if self.native and pref['timer'] else ''
+        note = {'breathe': f"呼吸最低亮度 {pref['floor']}%",
+                'media': f"追色飽和度 {pref['saturation']}%",
+                'gradient': '點選色帶可改色，三色依序循環。',
+                'temperature': '可在「個人化」調整低、中、高溫對應的燈色。'}
+        default = '僅預覽不接管燈具。所有模式都不調整轉速。'
+        self.summary.setText((note.get(self.mode,default) if self.native else '所有模式都不調整風扇轉速。') + timer)
+
+    def _customize(self):
+        if self.engine.active or self.worker or not self.native:
+            return
+        if not self.valid:
+            self._notify('請先輸入完整的六位色碼。', 'bad')
+            return
+        options = dict(self.preferences, mode=self.mode, color=self.shade,
+                       brightness=self.level.value(), speed=self.speed.value(),
+                       low=self.low.value(), high=self.high.value())
+        try:
+            dialog = StyleDialog(self, options, panel.HOME/'light-profiles.json')
+        except RuntimeError as exc:
+            self._notify(str(exc), 'bad')
+            return
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            pref = self.preferences = dialog.values
+        finally:
+            dialog.deleteLater()
+        self._palette()
+        self.code.setText(pref['color'])
+        self.level.setValue(pref['brightness'])
+        self.speed.setValue(pref['speed'])
+        self.low.setValue(pref['low'])
+        self.high.setValue(pref['high'])
+        self._mode(pref['mode'])
+        self._remember()
+
     def _source(self, backend):
         self.backend = backend
         self.native = backend in light_engine.BACKENDS
@@ -425,21 +519,33 @@ class LightingDialog(QDialog):
         for key, b in self.routes.items():
             b.setChecked(key == backend)
         self.follow.setVisible(self.native)
+        self.personalize.setVisible(self.native)
+        self.background.setVisible(self.native)
+        supported = backend == 'aura' or (backend == 'windows' and self.ambient)
+        self.background.setEnabled(supported)
+        self.background.blockSignals(True)
+        self.background.setChecked(supported and self.allow_background.get(backend, True))
+        self.background.blockSignals(False)
+        self.background.setToolTip('切換程式或縮到系統匣時保持連動。' if supported else
+                                   'Windows 需要已註冊的背景版。詳見使用說明。')
         self.trial.setVisible(self.native and not self.engine.active)
         self.styles['breathe'].setEnabled(not self.zoned)
         self.styles['rainbow'].setEnabled(not self.zoned)
         if self.native:
-            self.scope.setText('不用 SignalRGB。套用整個 Windows 燈具，離開圓映前景即停止。'
-                               if backend == 'windows' else
-                               '需 ASUS Lighting Service。會接管所有 Aura 燈具，停止或失敗時可能全部恢復預設。')
-            self.effect_hint.setText('Windows 動態光源  ·  前景控制' if backend == 'windows' else 'Aura  ·  限唯一可辨識的主機板燈條')
+            if backend == 'windows':
+                self.scope.setText('套用整個燈具。請在 Windows「動態光源」確認背景控制優先順序。'
+                                   if self.ambient else
+                                   '單檔版僅限前景。背景連動需註冊 Windows 背景版，或另選 ASUS Aura。')
+            else:
+                self.scope.setText('需 ASUS Lighting Service。會接管所有 Aura 燈具，停止或失敗時可能全部恢復預設。')
+            self._background_changed()
             self.apply.setText('啟用燈效')
         else:
             self.effect_hint.setText('單區燈色  ·  需 Direct 模式' if self.zoned else '同步燈效')
             self.apply.setText('套用至燈區' if self.zoned else '套用同步燈效')
-            if self.mode in ('temperature','media'):
+            if self.mode in ('temperature','media','gradient'):
                 self.mode = 'solid'
-        self._mode(self.mode if self.styles[self.mode].isEnabled() else 'solid')
+        self._mode('solid' if self.zoned and self.mode in ('breathe', 'rainbow') else self.mode)
 
     def _mode(self, key):
         self.mode = key
@@ -450,7 +556,10 @@ class LightingDialog(QDialog):
         for widget in (self.code, self.pick):
             widget.setEnabled(editable)
         self.level.setEnabled(editable or self.native and key != 'off')
-        self.speed.setEnabled(key == 'breathe')
+        self.speed.setEnabled(key == 'breathe' or self.native and key in ('rainbow','gradient'))
+        self.manual_color.setVisible(key != 'gradient')
+        self.stripe.setVisible(key == 'gradient')
+        self._summary()
         self._update()
 
     def _notify(self, text, kind='caption'):
@@ -480,6 +589,9 @@ class LightingDialog(QDialog):
         display = light_engine.MODES[self.mode] if self.mode not in ('solid', 'breathe') else (
             self.output if self.valid else '色碼未完成')
         self.preview_label.setText('燈環預覽   ·   ' + display)
+        self.ring.brightness = self.level.value() if self.native else 100
+        self.ring.floor = self.preferences['floor'] if self.native else 6
+        self.ring.colors = tuple(self.preferences['colors'])
         self.ring.set_style(self.mode, '#000000' if self.mode == 'off' else self.output, self.speed.value())
         if self.native:
             self._native_ready()
@@ -548,7 +660,10 @@ class LightingDialog(QDialog):
                 None if preview else self.target.currentData(), self.mode,
                 self.shade, self.level.value(), self.speed.value(),
                 self.sensor.currentData() if self.mode == 'temperature' else None,
-                self.low.value(), self.high.value(), follow)
+                self.low.value(), self.high.value(), follow,
+                colors=tuple(self.preferences['colors']), floor=self.preferences['floor'],
+                saturation=self.preferences['saturation'], timer=self.preferences['timer'],
+                background=not preview and self.background.isEnabled() and self.background.isChecked())
         if not preview:
             if not job.target or job.target.reason:
                 return
@@ -561,12 +676,15 @@ class LightingDialog(QDialog):
                 detail += ' · ' + self.output
             message = f'{job.target.title}\n{detail}\n\n'
             if self.backend == 'windows':
-                message += ('將接管所選 Windows 燈具的所有燈珠，可能包含多組風扇。'
-                            '切換至其他應用程式後，圓映會停止並交還控制權。')
+                message += '將接管所選 Windows 燈具的所有燈珠，可能包含多組風扇。'
             else:
                 message += ('ASUS Aura 會接管全部 Aura 裝置。只對唯一可辨識的主機板燈條送色。'
                             '即使找不到唯一燈條而中止，釋放時也可能讓所有 Aura 裝置恢復預設燈效。'
                             '\n請先儲存原效果並退出其他燈控程式。')
+            message += '\n\n' + ('切換程式或縮到系統匣後仍會連動。' if job.background
+                                  else '離開前景後會停止並交還控制權。')
+            if job.timer:
+                message += f' {job.timer} 分鐘後停止。'
             if not self._confirm(message):
                 return
         picture = None
@@ -587,6 +705,10 @@ class LightingDialog(QDialog):
     def _running(self):
         active = self.engine.active
         self.editor.setEnabled(not active)
+        self.personalize.setEnabled(not active)
+        self.to_tray.setVisible(bool(active and self.engine.worker.program.background
+                                     and getattr(self.parent(), 'tray', None)))
+        self.to_tray.setEnabled(active and not self.engine.worker.cancel.is_set())
         self.ring.setEnabled(not active)
         for b in (*self.routes.values(), *self.chips):
             b.setEnabled(not active)
@@ -608,7 +730,9 @@ class LightingDialog(QDialog):
             if self.engine.color:
                 self.ring.set_style('solid', self.engine.color, 50)
                 self.preview_label.setText((self.engine.detail+'  '+self.engine.color).strip())
-            self._notify(self.engine.message,'good')
+            elif self.engine.worker.waiting:
+                self.preview_label.setText('等待 Windows 交還燈控權')
+            self._notify(self.engine.message,'scope' if self.engine.worker.waiting else 'good')
 
     def _choose(self, color):
         if self.engine.active:
@@ -712,6 +836,10 @@ class LightingDialog(QDialog):
     def _remember(self):
         self.saved.update(color=self.shade, level=self.level.value(), speed=self.speed.value(),
                           mode=self.mode, zoned=self.zoned, backend=self.backend)
+        if self.native:
+            self.saved.update(look=dict(self.preferences), background=dict(self.allow_background))
+            if self.low.value() < self.high.value():
+                self.saved['look'].update(low=self.low.value(), high=self.high.value())
 
     def _confirm(self, text):
         dialog = QMessageBox(QMessageBox.Question, '確認燈效範圍', '', parent=self)
