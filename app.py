@@ -21,6 +21,9 @@ from favorites_ui import FavoritesUI
 from shelf_job import ShelfJob
 from session import Playback, Job
 from monitor import Monitor
+from lighting_ui import LightingDialog
+
+VERSION = '1.13'
 
 MINT = '#62e3cb'
 
@@ -105,7 +108,7 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
         super().__init__()
         self.testing=testing
         self.setObjectName('main')
-        self.setWindowTitle("圓映  ·  LumaPanel 1.12")
+        self.setWindowTitle(f"圓映  ·  LumaPanel {VERSION}")
         self.setWindowIcon(icon())
         self.setStyleSheet(CSS)
         self.setAcceptDrops(True)
@@ -157,9 +160,17 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
         self.setup_history(button)
         self.setup_favorites(button)
         self.monitor=Monitor(self,button)
+        self.light_dialog=None
+        self.light_settings={}
+        self.light_action=QAction('風扇 RGB…',self)
+        self.light_action.setShortcut('Ctrl+Shift+L')
+        self.light_action.triggered.connect(self.open_lights)
+        self.addAction(self.light_action)
+        self.files.menu().addAction(self.light_action)
+        self.tray_menu.insertAction(self.tray_browse,self.light_action)
         self.files.menu().addSeparator()
         self.notes_action=self.files.menu().addAction('更新日誌與元件資訊…',self.show_notes)
-        self.brand=label('LumaPanel  1.12','sub')
+        self.brand=label('LumaPanel  '+VERSION,'sub')
         top.addLayout(row(logo,label('圓映','title'),self.brand,None,
                           self.indicator,self.refresh,self.monitor.button,self.shelf_button,self.files,self.add))
         top.addWidget(self.strip)
@@ -239,7 +250,9 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
         self.cancel=button('取消轉檔',self.cancel_render)
         self.cancel.hide()
         self.minimize=button('縮到系統匣',self.background)
-        bottom=row(self.status,self.cancel,self.stop,self.minimize)
+        self.light_button=button('風扇 RGB',self.open_lights)
+        self.light_button.setToolTip('從素材取色，預覽及套用風扇燈效。  Ctrl+Shift+L')
+        bottom=row(self.status,self.cancel,self.light_button,self.stop,self.minimize)
         bottom.setStretch(0,1)
         top.addLayout(bottom)
         action=QAction(self)
@@ -247,9 +260,23 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
         action.triggered.connect(lambda:self.pick())
         self.addAction(action)
 
+    def open_lights(self):
+        if self.quitting:return
+        if self.isHidden() or self.isMinimized():self.restore()
+        if self.light_dialog is None:
+            self.light_dialog=LightingDialog(self,self.preview,self.light_settings)
+            self.light_dialog.finished.connect(self._lights_closed)
+            self.light_dialog.open()
+        else:
+            self.light_dialog.raise_()
+            self.light_dialog.activateWindow()
+
+    def _lights_closed(self):
+        self.light_dialog=None
+
     def show_notes(self):
         dialog=QDialog(self)
-        dialog.setWindowTitle('圓映  ·  LumaPanel 1.12')
+        dialog.setWindowTitle('圓映  ·  LumaPanel '+VERSION)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.resize(655,470)
         layout=QVBoxLayout(dialog)
@@ -647,6 +674,13 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
         self.close()
 
     def closeEvent(self,event):
+        if self.light_dialog:
+            if self.light_dialog.worker is not None:
+                self.quitting=False
+                event.ignore()
+                self.light_dialog.raise_()
+                return
+            self.light_dialog.reject()
         if self.monitor.dialog:self.monitor.dialog.reject()
         if self.shelf_dialog is not None:self.shelf_dialog.reject()
         if self.busy:

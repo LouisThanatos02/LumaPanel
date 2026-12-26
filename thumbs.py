@@ -35,7 +35,7 @@ def thumb_icon(clip,view,frame) -> QIcon:
 
 
 class Filmstrip(QObject):
-    """Cache source frames, not crops. Only decode missing in-points, one at a time."""
+    """Keep bounded source and icon caches. Only decode missing in-points."""
     SIDE=320
     LIMIT=48
 
@@ -43,6 +43,7 @@ class Filmstrip(QObject):
         super().__init__(window)
         self.window=window
         self.frames=OrderedDict()
+        self.icons=OrderedDict()
         self.pending=None
         self.process=None
         self.failed=set()
@@ -72,7 +73,15 @@ class Filmstrip(QObject):
             key=(c.key,c.checksum,0)
             if key not in self.frames:self.put(key,QImage.fromData(c.first))
         self.frames.move_to_end(key)
-        return thumb_icon(c,item.view,self.frames[key])
+        frame=self.frames[key]
+        # A decoded in-point can replace the temporary poster without an edit.
+        # Use the actual pixels and integer paint geometry; rect clamps its view.
+        crop=(frame.cacheKey(),item.view.angle,replace(item.view).rect(c))
+        if crop not in self.icons:
+            self.icons[crop]=thumb_icon(c,item.view,frame)
+            if len(self.icons)>self.LIMIT:self.icons.popitem(last=False)
+        self.icons.move_to_end(crop)
+        return QIcon(self.icons[crop])
 
     def refresh(self,index):
         w=self.window

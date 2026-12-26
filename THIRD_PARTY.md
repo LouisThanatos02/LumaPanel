@@ -9,4 +9,6 @@
 
 在 Windows 使用原始碼及 build.ps1 可以替換相容的 Qt 函式庫並重新封裝。可透過 IMAGEIO_FFMPEG_EXE 指定替代的 FFmpeg 執行檔後重新建置。授權文字隨程式封裝，亦可在[原始碼倉庫](https://github.com/LouisThanatos02/LumaPanel/tree/main/licenses)查看。
 
-J-Center、ADB、原廠面板程式、ARGUS、MSI Afterburner 與 NVIDIA 驅動均未隨附。
+J-Center、ADB、原廠面板程式、ARGUS、MSI Afterburner、NVIDIA 驅動、SignalRGB 與 OpenRGB 均未隨附。
+
+燈效功能使用 [SignalRGB 應用程式連結](https://docs.signalrgb.com/guides/advanced-features/application-urls/) 或 [OpenRGB SDK 通訊協定](https://gitlab.com/CalcProgrammer1/OpenRGB/-/blob/master/Documentation/OpenRGBSDK.md)。圓映不內含這兩款程式的燈效、裝置外掛或驅動。

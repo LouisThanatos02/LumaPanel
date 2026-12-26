@@ -1,4 +1,4 @@
-"""Named, local-only overlay layouts. Never persist a frame or a sensor sample."""
+"""Overlay layouts and single-preset exchange. Never persist a frame or sensor sample."""
 from dataclasses import replace
 from html import escape
 import json
@@ -7,7 +7,7 @@ import unicodedata
 
 from PySide6.QtCore import QIODevice, QLockFile, QRectF, QSaveFile, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QLinearGradient
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout, QInputDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QInputDialog,
                                QLabel, QListWidget, QListWidgetItem, QMessageBox,
                                QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 import overlay
@@ -25,19 +25,39 @@ def _builtins():
 BUILTINS = _builtins()
 _LIMIT = 1024 * 1024
 _BAD = '私人範本檔異常，已保留原檔。仍可套用內建排版。'
+_SUFFIX = '.lumapreset'
+_FILTER = f'圓映排版範本 (*{_SUFFIX})'
+_SHARE_LIMIT = 16 * 1024
 
 
-def _name(raw, taken):
+def _title(raw):
     if not isinstance(raw, str):
         raise ValueError('名稱格式錯誤。')
     name = raw.strip()
     if not 1 <= len(name) <= 32 or not name.replace('\u3000', ' ').isprintable():
         raise ValueError('請輸入 1 到 32 個可見字元。')
-    def key(s):
-        return unicodedata.normalize('NFKC', s).casefold()
-    if any(key(name) == key(other) for other in (*BUILTINS, *taken)):
+    return name
+
+
+def _key(name):
+    return unicodedata.normalize('NFKC', name).casefold()
+
+
+def _name(raw, taken):
+    name = _title(raw)
+    if _key(name) in {_key(other) for other in (*BUILTINS, *taken)}:
         raise ValueError('已有同名範本，請換個名稱。')
     return name
+
+
+def _available(name, taken):
+    used = {_key(other) for other in (*BUILTINS, *taken)}
+    proposal, index = name, 1
+    while _key(proposal) in used:
+        index += 1
+        number = f' ({index})'
+        proposal = name[:32-len(number)].rstrip()+number
+    return proposal
 
 
 def _read(path):
@@ -77,6 +97,12 @@ def _decode(raw):
     return rows
 
 
+def _write(path, raw):
+    target = QSaveFile(str(path))
+    if (not target.open(QIODevice.WriteOnly) or target.write(raw) != len(raw) or not target.commit()):
+        raise OSError('save')
+
+
 def _save(path, rows, previous):
     data = {'version': 1, 'presets': [{'name': n, 'layer': layer.to_dict()} for n, layer in rows.items()]}
     raw = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf8')
@@ -89,12 +115,45 @@ def _save(path, rows, previous):
     try:
         if _read(path) != previous:
             raise ValueError('範本檔已變更，請重新開啟範本視窗。')
-        target = QSaveFile(str(path))
-        if (not target.open(QIODevice.WriteOnly) or target.write(raw) != len(raw) or not target.commit()):
-            raise OSError('save')
+        _write(path, raw)
         return raw
     finally:
         lock.unlock()
+
+
+def _check_file(path):
+    if path.suffix.lower() != _SUFFIX or ':' in path.name:
+        raise ValueError(f'請選擇 {_SUFFIX} 排版範本檔。')
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError('請直接選擇一般範本檔。')
+
+
+def _import_file(path):
+    _check_file(path)
+    with path.open('rb') as stream:
+        raw = stream.read(_SHARE_LIMIT+1)
+    if len(raw) > _SHARE_LIMIT:
+        raise ValueError('單一範本不能超過 16 KiB。')
+    try:
+        doc = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique)
+        if (type(doc) is not dict or doc.keys() != {'format', 'version', 'name', 'layer'}
+                or doc['format'] != 'LumaPanel.Preset' or type(doc['version']) is not int
+                or doc['version'] != 1 or _title(doc['name']) != doc['name']):
+            raise ValueError
+        return doc['name'], overlay.Layer.from_dict(doc['layer'])
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        raise ValueError('無法匯入，請確認檔案是相容的圓映單一範本。') from None
+
+
+def _export_file(path, name, layer):
+    if not path.suffix:
+        path = path.with_suffix(_SUFFIX)
+        # The native file picker did not confirm replacement for an inferred path.
+        if path.exists():
+            raise ValueError('已有同名檔案，請換個檔名。')
+    _check_file(path)
+    doc = {'format': 'LumaPanel.Preset', 'version': 1, 'name': _title(name), 'layer': layer.to_dict()}
+    _write(path, json.dumps(doc, ensure_ascii=False, indent=2).encode('utf8'))
 
 
 _STYLE = """
@@ -180,6 +239,12 @@ class PresetDialog(QDialog):
         title.setObjectName('heading')
         top.addWidget(title)
         top.addStretch()
+        self.import_button = self._button('匯入…', self._import)
+        self.import_button.setToolTip('從 .lumapreset 檔案新增私人範本。')
+        self.export_button = self._button('匯出…', self._export)
+        self.export_button.setToolTip('只匯出清單中選取的範本名稱與排版。')
+        top.addWidget(self.import_button)
+        top.addWidget(self.export_button)
         self.add = self._button('儲存目前排版…', self._add)
         self.add.setToolTip('將疊圖編輯器中的排版存為新的私人範本。')
         top.addWidget(self.add)
@@ -229,6 +294,7 @@ class PresetDialog(QDialog):
         except (ValueError, OSError, TypeError, OverflowError, RecursionError):
             self.custom = {}
             self.add.setEnabled(False)
+            self.import_button.setEnabled(False)
             self._notify(_BAD, True)
         else:
             self._notify('只儲存排版和背景構圖，不含素材與硬體讀值。')
@@ -286,18 +352,18 @@ class PresetDialog(QDialog):
             self._populate(selected)
             self._notify(message)
 
-    def _ask_name(self, title, initial=''):
+    def _ask_name(self, title, initial='', *, importing=False):
         prompt = QInputDialog(self)
         prompt.setObjectName('prompt')
         prompt.setWindowTitle(title)
         prompt.setLabelText('範本名稱（最多 32 字）')
         prompt.setTextValue(initial)
-        prompt.setOkButtonText('改名' if initial else '儲存')
+        prompt.setOkButtonText('匯入' if importing else '改名' if initial else '儲存')
         prompt.setCancelButtonText('取消')
         try:
             if not prompt.exec():
                 return None
-            return _name(prompt.textValue(), (n for n in self.custom if n != initial))
+            return _name(prompt.textValue(), (n for n in self.custom if importing or n != initial))
         except ValueError as exc:
             self._notify(str(exc), True)
         finally:
@@ -307,6 +373,39 @@ class PresetDialog(QDialog):
         name = self._ask_name('儲存目前排版')
         if name:
             self._commit({**self.custom, name: self.current}, name, '目前排版已存為私人範本。')
+
+    def _import(self):
+        file, _ = QFileDialog.getOpenFileName(self, '匯入排版範本', '', _FILTER)
+        if not file:
+            return
+        try:
+            title, layer = _import_file(Path(file))
+        except OSError:
+            self._notify('無法讀取範本，請確認檔案與讀取權限。', True)
+            return
+        except ValueError as exc:
+            self._notify(str(exc), True)
+            return
+        suggestion = _available(title, self.custom)
+        name = self._ask_name('匯入私人範本' if suggestion == title else '已有同名範本，請確認新名稱',
+                              suggestion, importing=True)
+        if name:
+            self._commit({**self.custom, name: layer}, name, '已匯入私人範本。按「套用排版」使用。')
+
+    def _export(self):
+        # A preset title may include path separators, reserved names or Windows wildcards.
+        stem = ''.join('_' if ch in r'<>:"/\|?*' else ch for ch in self.name)
+        file, _ = QFileDialog.getSaveFileName(self, '匯出選取的範本', f'圓映-{stem}{_SUFFIX}', _FILTER)
+        if not file:
+            return
+        try:
+            _export_file(Path(file), self.name, self.rows[self.name])
+        except OSError:
+            self._notify('無法匯出，請確認資料夾權限與可用空間。', True)
+        except ValueError as exc:
+            self._notify(str(exc), True)
+        else:
+            self._notify('已匯出所選範本的名稱與排版。')
 
     def _rename(self):
         name = self._ask_name('更改範本名稱', self.name)

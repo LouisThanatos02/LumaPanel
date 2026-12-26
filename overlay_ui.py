@@ -34,15 +34,19 @@ def _button(text, action):
     return widget
 
 
-def _swatch(color):
+def _swatch(color, mixed=False):
     icon = QPixmap(32, 32)
     icon.fill(Qt.transparent)
     with QPainter(icon) as p:
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(QPen(QColor('#9fb4c4'), 2))
-        p.setBrush(QColor(color) if color != 'none' else Qt.NoBrush)
+        p.setBrush(QColor(color) if not mixed and color != 'none' else Qt.NoBrush)
         p.drawRoundedRect(2, 2, 28, 28, 7, 7)
-        if color == 'none':
+        if mixed:
+            p.setPen(QPen(QColor('#dce4ef'), 3, Qt.SolidLine, Qt.RoundCap))
+            for x in (9, 16, 23):
+                p.drawPoint(x, 16)
+        elif color == 'none':
             p.drawLine(5, 27, 27, 5)
     return QIcon(icon)
 
@@ -60,7 +64,10 @@ class CheckBox(QCheckBox):
             p.setPen(QPen(QColor(highlight if self.isChecked() else outline), 1.2))
             p.setBrush(QColor(highlight if self.isChecked() else '#12212f'))
             p.drawRoundedRect(QRectF(1, y-7, 14, 14), 3, 3)
-            if self.isChecked():
+            if self.checkState() == Qt.PartiallyChecked:
+                p.setPen(QPen(QColor('#102c30'), 2, Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(5, int(y), 11, int(y))
+            elif self.isChecked():
                 path = QPainterPath()
                 path.moveTo(4.5, y)
                 path.lineTo(7, y+2.5)
@@ -88,6 +95,27 @@ class StepBox(QSpinBox):
                 p.drawLine(c.x(), c.y()+2*direction, c.x()+3, c.y()-direction)
 
 
+class _FontBox(StepBox):
+    """Mixed sizes use a display-only sentinel, never a layer value."""
+    def display(self, size, mixed=False):
+        with QSignalBlocker(self):
+            self._anchor = size
+            self.setMinimum(17 if mixed else 18)
+            self.setSpecialValueText('混合' if mixed else '')
+            self.setValue(17 if mixed else size)
+
+    def stepEnabled(self):
+        if self.value() == 17 and self.specialValueText():
+            return self.StepEnabledFlag.StepUpEnabled | self.StepEnabledFlag.StepDownEnabled
+        return super().stepEnabled()
+
+    def stepBy(self, steps):
+        if self.value() == 17 and self.specialValueText():
+            self.setValue(max(18, min(48, self._anchor + steps)))
+        else:
+            super().stepBy(steps)
+
+
 class OverlayEditor(QFrame):
     changed = Signal()
 
@@ -99,7 +127,7 @@ class OverlayEditor(QFrame):
         self._applied = canvas.layer
         self._undo = []
         self._redo = []
-        self._backgrounds = {}
+        self._backgrounds = {i.key: i.bg for i in canvas.layer.items if i.bg != 'none'}
         self.picker = None
         self.preset_path = None
         self.preset_dialog = None
@@ -153,21 +181,20 @@ class OverlayEditor(QFrame):
         style.setSpacing(5)
         selector.currentIndexChanged.connect(self._choose)
         style.addWidget(selector, 1)
-        self.font_size = StepBox()
+        self.font_size = _FontBox()
         self.font_size.setAccessibleName('字級')
         self.font_size.setToolTip('設定投放字級，也能在圓形預覽拉動元件的邊緣或角落。')
         self.font_size.setRange(18, 48)
         self.font_size.setFixedWidth(73)
         self.font_size.setSuffix(' px')
         self.font_size.setKeyboardTracking(False)
-        self.font_size.valueChanged.connect(lambda n: self._update(selector.currentData(), size=n))
+        self.font_size.valueChanged.connect(self._resize)
         style.addWidget(self.font_size)
         self.color = _button('字色', lambda: self._pick('color'))
         self.background = _button('底色', lambda: self._pick('bg'))
         self.transparent = CheckBox('透明')
         self.transparent.setMinimumWidth(52)
-        self.transparent.setToolTip('隱藏選取數值的半透明底色。')
-        self.transparent.toggled.connect(self._toggle_background)
+        self.transparent.clicked.connect(self._toggle_background)
         for widget in (self.color, self.background, self.transparent):
             style.addWidget(widget)
         layout.addLayout(style)
@@ -192,7 +219,8 @@ class OverlayEditor(QFrame):
         self.arrange.setMinimumWidth(57)
         self.arrange.setStyleSheet('QPushButton {padding-right:16px;}')
         self.help = QLabel('拖曳框選或 Ctrl 多選')
-        self.help.setToolTip('拉邊角縮放，按 Alt 暫停吸附。選取多個元件後可整組移動，或用「排列」對齊。')
+        self.help.setToolTip('拉邊角縮放，按 Alt 暫停吸附。多選後可整組移動、排列及調整樣式。'
+                             '色塊內的三點或透明框內的短線表示各項設定不同。')
         self.help.setObjectName('hint')
         help_line = QHBoxLayout()
         help_line.setSpacing(9)
@@ -248,7 +276,6 @@ class OverlayEditor(QFrame):
         self.scale.installEventFilter(self)
         self.scale_value.valueChanged.connect(self.scale.setValue)
         self.scale.sliderReleased.connect(self._record)
-        canvas.selectedChanged.connect(self._selected)
         canvas.sizePreview.connect(self._preview_size)
         canvas.selectionChanged.connect(self._selection)
         canvas.backgroundPreview.connect(self._offset)
@@ -274,9 +301,8 @@ class OverlayEditor(QFrame):
         if not result or chosen is None:return
         self.move_bg.setChecked(False)
         self.canvas.set_layer(chosen)
-        self._backgrounds.clear()
         self._select_first()
-        self._record()
+        self._record(reset=True)
 
     def _all(self):
         self.move_bg.setChecked(False)
@@ -291,11 +317,12 @@ class OverlayEditor(QFrame):
 
     def _selection(self):
         n=len(self.canvas.selection)
+        self._selected(self.canvas.selected)
         self.arrange.setEnabled(not self.move_bg.isChecked())
         for mode, action in self.alignment.items():
             action.setEnabled(n>=(3 if mode.startswith('space') else 2))
         self.help.setText('拖動背景中' if self.move_bg.isChecked() else
-                          f'已選 {n} 項，可整組移動' if n>1 else '拖曳框選或 Ctrl 多選')
+                          f'已選 {n} 項，批次調整' if n>1 else '拖曳框選或 Ctrl 多選')
 
     def _pan_mode(self,on):
         self.canvas.set_background_mode(on)
@@ -355,31 +382,47 @@ class OverlayEditor(QFrame):
         self._selected(item.key)
 
     def _preview_size(self, size):
-        with QSignalBlocker(self.font_size):
-            self.font_size.setValue(size)
+        self.font_size.display(size)
 
     def _selected(self, key):
         for control in (self.font_size, self.color, self.background, self.transparent):
             control.setEnabled(bool(key))
-        if not key:
-            with QSignalBlocker(self.selector):
-                self.selector.setCurrentIndex(-1)
-            return
-        item = self.canvas.layer.get(key)
+        items = [self.canvas.layer.get(k) for k in self.canvas.selection]
+        count = len(items)
         for k, check in self.checks.items():
             with QSignalBlocker(check):
                 check.setChecked(self.canvas.layer.get(k).enabled)
         with QSignalBlocker(self.selector):
-            self.selector.setCurrentIndex(self.selector.findData(key))
-        self._preview_size(item.size)
+            if count > 1:
+                if self.selector.count() == len(_LABELS):
+                    self.selector.addItem('')
+                self.selector.setItemText(len(_LABELS), f'已選 {count} 項')
+                self.selector.setCurrentIndex(len(_LABELS))
+            else:
+                if self.selector.count() > len(_LABELS):
+                    self.selector.removeItem(len(_LABELS))
+                self.selector.setCurrentIndex(self.selector.findData(key) if key else -1)
+        if not key:
+            return
+        item = items[-1]
+        mixed = any(i.size != item.size for i in items)
+        self.font_size.display(item.size, mixed)
+        self.font_size.setToolTip(f'字級不同，輸入數字統一字級。箭頭從最後選取的 {item.size} px 調整。'
+                                  if mixed else '設定選取數值的字級。單選時也可拉動邊緣或角落。')
+        clear = sum(i.bg == 'none' for i in items)
+        partial = 0 < clear < count
         with QSignalBlocker(self.transparent):
-            self.transparent.setChecked(item.bg == 'none')
-        if item.bg != 'none':
-            self._backgrounds[key] = item.bg
-        self.color.setIcon(_swatch(item.color))
-        self.background.setIcon(_swatch(item.bg))
-        self.color.setToolTip(f'文字顏色　{item.color}')
-        self.background.setToolTip('設定半透明底色')
+            self.transparent.setTristate(partial)
+            self.transparent.setCheckState(Qt.PartiallyChecked if partial else
+                                           Qt.Checked if clear else Qt.Unchecked)
+        self.transparent.setToolTip('部分透明。點一下全部透明，再點一下還原各項底色。'
+                                    if partial else '隱藏選取數值的底色，取消時還原各項底色。')
+        for button, field in ((self.color, 'color'), (self.background, 'bg')):
+            value = getattr(item, field)
+            mixed = any(getattr(i, field) != value for i in items)
+            button.setIcon(_swatch(value, mixed))
+            detail = '混合' if mixed else '透明' if value == 'none' else value
+            button.setToolTip(f'{button.text()}　{detail}。套用至選取的 {count} 項。')
 
     def _choose(self):
         self.move_bg.setChecked(False)
@@ -387,16 +430,36 @@ class OverlayEditor(QFrame):
         if self.canvas.isVisible():
             self.canvas.setFocus()
 
-    def _update(self, key, **changes):
+    def _update(self, key, *, enabled):
         self.move_bg.setChecked(False)
         self.canvas.select(key)
-        if 'size' in changes:
-            self.canvas.set_layer(self.canvas.resize_selected(changes['size']))
-            if self.canvas.layer.get(key).size!=changes['size']:
-                QToolTip.showText(self.font_size.mapToGlobal(self.font_size.rect().bottomLeft()),
-                                  '已達相鄰元件邊界，請先移開或關閉吸附。',self.font_size)
-        else:self.canvas.set_layer(self.canvas.layer.update(key, **changes))
+        self.canvas.set_layer(self.canvas.layer.update(key, enabled=enabled))
         self._selected(key)
+        self._record()
+
+    def _resize(self, size):
+        keys = self.canvas.selection
+        if not keys or size < 18:
+            return
+        if len(keys) == 1:
+            candidate = self.canvas.resize_selected(size)
+            blocked = candidate.get(keys[0]).size != size
+        else:
+            original = candidate = self.canvas.layer
+            for key in keys:
+                candidate = candidate.update(key, size=size)
+            blocked = self.canvas.snapping and not overlay._clear(original, candidate, keys)
+            if blocked:
+                candidate = original
+        if blocked:
+            QToolTip.showText(self.font_size.mapToGlobal(self.font_size.rect().bottomLeft()),
+                              '空間不足，請先移開元件、縮小字級或關閉吸附。', self.font_size)
+        self._apply_style(candidate)
+
+    def _apply_style(self, layer):
+        self.move_bg.setChecked(False)
+        self.canvas.set_layer(layer)
+        self._selected(self.canvas.selected)
         self._record()
 
     def _scale(self, value):
@@ -409,11 +472,16 @@ class OverlayEditor(QFrame):
         if not self.scale.isSliderDown():
             self._record()
 
-    def _record(self):
+    def _snapshot(self):
+        return self._applied, self.canvas.selection, self._backgrounds.copy()
+
+    def _record(self, *_, reset=False):
         # Canvas commits one edit at mouse release, independent of frame updates.
         if self._applied == self.canvas.layer:
             return
-        self._undo.append((self._applied, self.canvas.selection))
+        self._undo.append(self._snapshot())
+        if reset:
+            self._backgrounds.clear()
         del self._undo[:-100]
         self._redo.clear()
         self._commit()
@@ -421,8 +489,8 @@ class OverlayEditor(QFrame):
     def _restore(self, source, destination):
         if not source:
             return
-        destination.append((self._applied, self.canvas.selection))
-        layer, selected = source.pop()
+        destination.append(self._snapshot())
+        layer, selected, self._backgrounds = source.pop()
         self.canvas.set_layer(layer)
         if selected:
             if len(selected)>1:self.canvas.select_many(selected)
@@ -434,23 +502,39 @@ class OverlayEditor(QFrame):
 
     def _commit(self):
         self._applied = self.canvas.layer
+        self._backgrounds.update((i.key, i.bg) for i in self._applied.items if i.bg != 'none')
         self._sync_scale()
         self.undo.setEnabled(bool(self._undo))
         self.redo.setEnabled(bool(self._redo))
         self.changed.emit()
 
     def _toggle_background(self, transparent):
-        key = self.selector.currentData()
-        self._update(key, bg='none' if transparent else self._backgrounds.get(key, '#08121e'))
+        layer = self.canvas.layer
+        for key in self.canvas.selection:
+            layer = layer.update(key, bg='none' if transparent else self._backgrounds.get(key, '#08121e'))
+        self._apply_style(layer)
 
     def _pick(self, field):
-        key = self.selector.currentData()
+        keys = self.canvas.selection
+        if not keys or self.picker:
+            return
+        key = keys[-1]
         item = self.canvas.layer.get(key)
         initial = item.color if field == 'color' else self._backgrounds.get(key, '#08121e')
         picker = self.picker = QColorDialog(QColor(initial), self)
         picker.setAttribute(Qt.WA_DeleteOnClose)
-        picker.setWindowTitle(_LABELS[key] + (' 字色' if field == 'color' else ' 底色'))
-        picker.colorSelected.connect(lambda color: self._update(key, **{field: color.name()}))
+        target = _LABELS[key] if len(keys) == 1 else f'已選 {len(keys)} 項'
+        picker.setWindowTitle(target + (' 字色' if field == 'color' else ' 底色'))
+
+        def apply_color(color):
+            if self.canvas.selection != keys:
+                return
+            layer = self.canvas.layer
+            for k in keys:
+                layer = layer.update(k, **{field: color.name()})
+            self._apply_style(layer)
+
+        picker.colorSelected.connect(apply_color)
         picker.finished.connect(self._closed)
         picker.open()
 
@@ -460,6 +544,5 @@ class OverlayEditor(QFrame):
     def _reset(self):
         self.move_bg.setChecked(False)
         self.canvas.set_layer(overlay.defaults())
-        self._backgrounds.clear()
         self._select_first()
-        self._record()
+        self._record(reset=True)
