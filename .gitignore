@@ -1,0 +1,20 @@
+# Only application sources, documentation, tests and build inputs are publishable.
+*
+!/.gitignore
+!/*.py
+!/LumaPanel.spec
+!/build.ps1
+!/app.ico
+!/requirements.txt
+!/README.md
+!/使用說明.md
+!/CHANGELOG.md
+!/THIRD_PARTY.md
+!/docs/
+!/docs/editor.png
+!/docs/presets.png
+!/tests/
+!/tests/run.py
+!/tests/*_test.py
+!/licenses/
+!/licenses/*.txt
