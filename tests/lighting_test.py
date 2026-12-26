@@ -96,6 +96,8 @@ def dialog_cases(app):
         d = LightingDialog(parent, preview, saved)
         d.show()
         app.processEvents()
+        assert d.windows.isChecked() and not d.apply.isEnabled()
+        d.sync.click()
         assert not d.apply.isEnabled() and not d.devices.isEnabled()
         opened = []
         def read_help():

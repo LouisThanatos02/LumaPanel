@@ -589,6 +589,11 @@ class Monitor(QObject):
                 else:
                     w.active=('素材疊圖 · ' if outgoing else '硬體快照 · ')+self.clock()
                 w.active_digest=None
+                if outgoing:
+                    bg=outgoing.background
+                    w.lights.cast(bg.clip.path,bg.digest,bg)
+                else:
+                    w.lights.cast()
                 w.stop.setText('停止並熄屏')
                 w.tray_stop.setText('停止並熄屏')
                 if w.tray:w.tray.setToolTip('圓映　·　'+w.active)

@@ -15,18 +15,24 @@
 
 > 「只傳數值」會用到原廠自訂主題，可能覆寫面板記住的自訂排版。請先保留原有配置。升級圓映時，保留程式旁的 `panel-cache` 和 `framing.json`。
 
-## 1.13 風扇 RGB
+## 1.14 原生燈控與連動
 
-按 **Ctrl + Shift + L**，直接點目前構圖取色，或從色票選擇。燈環在電腦上先預覽，按套用並確認後才會送出指令。
+按 **Ctrl + Shift + L** 開啟「風扇 RGB」。預設使用 Windows 動態光源，支援 LampArray 的裝置無須安裝 SignalRGB。想先看效果，載入影片後按「素材追色 → 僅預覽」，左側燈環就會跟著畫面變色，不會接管燈具。
 
-![風扇 RGB 視窗與目前構圖的取色色票](docs/rgb.png)
+![Windows 原生燈控與 CPU 溫度色階，示範裝置](docs/rgb.png)
+
+- **素材追色**　可跟隨正在投放的成品，或取樣目前編輯的構圖與片段。動畫以本機時間估算播放位置，每秒取色 5 次。
+- **溫度連動**　讀取感測器，選擇 CPU 或 GPU。自行設定低溫、高溫色階，燈色從藍青經黃色漸變至紅色。只反映讀值，不影響轉速。
+- **開始與停止**　按「讀取裝置」，選擇目標，按「啟用燈效」並確認。可從燈控視窗或系統匣停止連動。不會在下次啟動自動接管。
 
 | 要達成的操作 | 選用工具 | 影響範圍 |
 | --- | --- | --- |
+| 原生燈控、追色、溫度連動 | [Windows LampArray](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/lighting-dynamic-lamparray) | 整個選定燈具，單檔版離開前景即停止 |
+| 華碩主機板燈條備援，同樣支援連動 | [ASUS Aura SDK](https://www.asus.com/microsite/aurareadydevportal/installation.html) | 接管所有 Aura 裝置，僅向唯一可辨識的主機板燈條寫入。釋放時可能全體恢復預設 |
 | 恆亮、呼吸、彩虹、熄燈 | [SignalRGB](https://docs.signalrgb.com/guides/advanced-features/application-urls/) | 所有參與同步的裝置，可能包含鍵盤和記憶體 |
 | 指定單一燈區恆亮或熄燈 | [OpenRGB 本機 SDK](https://gitlab.com/CalcProgrammer1/OpenRGB/-/blob/master/Documentation/OpenRGBSDK.md) | 選取的 Direct 逐燈區，需支援 SDK 通訊協定 v4 |
 
-燈控軟體另行安裝，請避免多套工具同時控制同一裝置。TUF 集線器若接到同一條主機板 ARGB 同步訊號，風扇會一起變色。PWM 轉速線不傳燈色。詳見[接線與疑難排解](使用說明.md#風扇-rgb)。
+Windows 原生模式使用系統介面，其餘路徑需另備對應服務或程式。請避免多套工具同時控制同一裝置。共用 TUF 集線器同步訊號的風扇會一起變色。詳見[接線與換板檢查](使用說明.md#風扇-rgb)。
 
 ## 排版與輪播
 
@@ -53,6 +59,6 @@ py -3.12 -m venv .dev
 .\build.ps1
 ```
 
-執行 `.\.dev\Scripts\python.exe app.py` 可開啟原始碼版。封裝結果為 `out\LumaPanel.exe`。1.13 測試涵蓋離線編輯、轉檔、模擬通訊、燈效連結與分區封包、單檔啟動。未驗證實際風扇亮燈或重新實測面板投放。
+執行 `.\.dev\Scripts\python.exe app.py` 可開啟原始碼版。封裝結果為 `out\LumaPanel.exe`。1.14 測試使用合成素材、模擬燈具與感測器，包含 WinRT 元件載入、各模式、錯誤釋放及單檔啟動。尚未實測實際主機板、風扇或面板投放，裝置名稱和可控範圍取決於驅動與韌體。
 
 圓映為獨立開發的非官方工具。詳見[第三方元件與授權](THIRD_PARTY.md)。

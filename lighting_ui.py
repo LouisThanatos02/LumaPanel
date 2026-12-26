@@ -1,13 +1,16 @@
-"""RGB controls are separate from the panel and never run on a timer."""
+"""Explicit lighting controls. Opening this dialog never starts a device session."""
 from html import escape
 from math import cos, pi
+from time import monotonic
 
 from PySide6.QtCore import Qt, QRectF, QPointF, QTimer, QThread
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import (QColorDialog, QComboBox, QDialog, QFrame, QHBoxLayout,
                                QLabel, QLineEdit, QMessageBox, QPushButton, QSizePolicy,
-                               QSlider, QStackedWidget, QVBoxLayout, QWidget)
+                               QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
+import ambient_media
+import light_engine
 import lighting
 import rgb_zone
 
@@ -23,7 +26,7 @@ QPushButton {padding:6px 10px; border-radius:9px; font-size:14px;}
 QPushButton#action {background:#63e5cb; color:#092a2c; border:none; font-weight:bold; padding:9px 18px;}
 QPushButton#action:hover {background:#94f4df;}
 QPushButton#action:disabled {background:#304554; color:#9bafbe;}
-QLineEdit, QComboBox {font:600 14px "Segoe UI"; padding:6px 9px;
+QLineEdit, QComboBox, QSpinBox {font:600 14px "Segoe UI"; padding:6px 9px;
   background:#182532; border:1px solid #3a5060; border-radius:8px;}
 QLineEdit:focus, QComboBox:focus {border-color:#67e8d1;}
 QLineEdit:disabled, QComboBox:disabled {color:#8294a4;}
@@ -173,7 +176,7 @@ class ZoneTask(QThread):
 
 
 class LightingDialog(QDialog):
-    def __init__(self, parent, preview, saved=None):
+    def __init__(self, parent, preview, saved=None, controller=None):
         super().__init__(parent)
         self.setObjectName('rgb')
         self.setWindowTitle('圓映  ·  風扇 RGB')
@@ -181,6 +184,11 @@ class LightingDialog(QDialog):
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setWindowModality(Qt.WindowModal)
         self.worker = None
+        self.engine = controller or light_engine.Controller(parent)
+        self.preview = preview
+        self.targets = []
+        self.sensors = []
+        self.backend = 'windows'
         self.saved = saved if saved is not None else {}
         self.signal_ok = lighting.signal_ready()
         self.zones = []
@@ -189,18 +197,21 @@ class LightingDialog(QDialog):
         self.shade = self.saved.get('color', '#62E3CB')
         self.output = self.shade
         self.valid = True
-        self.resize(698, 500)
-        self.setMinimumWidth(655)
+        self.resize(796, 550)
+        self.setMinimumWidth(746)
         page = QVBoxLayout(self)
         page.setContentsMargins(22, 18, 22, 18)
         page.setSpacing(14)
-        self.sync = button('SignalRGB  ·  同步', lambda: self._source(False))
-        self.single = button('OpenRGB  ·  分區', lambda: self._source(True))
-        for b in (self.sync, self.single):
+        self.windows = button('Windows 原生', lambda: self._source('windows'))
+        self.aura = button('ASUS Aura', lambda: self._source('aura'))
+        self.sync = button('SignalRGB', lambda: self._source('signal'))
+        self.single = button('OpenRGB', lambda: self._source('zone'))
+        self.routes = {'windows':self.windows, 'aura':self.aura, 'signal':self.sync, 'zone':self.single}
+        for b in self.routes.values():
             b.setCheckable(True)
         self.hub = button('TUF 接線說明', self._hub_help)
         self.hub.setObjectName('text')
-        page.addLayout(row(label('風扇 RGB', 'title'), self.hub, None, self.sync, self.single))
+        page.addLayout(row(label('風扇 RGB', 'title'), self.hub, None, *self.routes.values()))
         self.body = QWidget()
         area = QHBoxLayout(self.body)
         area.setSpacing(20)
@@ -237,9 +248,11 @@ class LightingDialog(QDialog):
             self.chips.append(b)
         swatches.addStretch()
         left.addLayout(swatches)
-        right = QVBoxLayout()
-        right.setSpacing(10)
-        area.addLayout(right, 1)
+        self.editor = QWidget()
+        right = QVBoxLayout(self.editor)
+        right.setContentsMargins(0,0,0,0)
+        right.setSpacing(9)
+        area.addWidget(self.editor, 1)
         self.sources = QStackedWidget()
         right.addWidget(self.sources)
         group = QWidget()
@@ -268,6 +281,18 @@ class LightingDialog(QDialog):
         top.addLayout(select)
         top.addWidget(label('先啟用本機 OpenRGB SDK 伺服器，請勿同時用其他程式控制同一顆燈控晶片。', 'scope', True))
         top.addStretch()
+        group = QWidget()
+        self.sources.addWidget(group)
+        top = QVBoxLayout(group)
+        top.setContentsMargins(0, 0, 0, 0)
+        self.target = self._combo('燈控裝置', '先讀取，再選擇裝置')
+        self.scan = button('讀取裝置', lambda: self._discover(self.backend))
+        line = row(self.target, self.scan)
+        line.setStretch(0, 1)
+        top.addLayout(line)
+        self.scope = label('', 'scope', True)
+        top.addWidget(self.scope)
+        top.addStretch()
         self.sources.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         right.addSpacing(3)
         self.effect_hint = label('', 'good')
@@ -280,16 +305,67 @@ class LightingDialog(QDialog):
             b.setCheckable(True)
             effects.addWidget(b)
         right.addLayout(effects)
+        self.follow = QWidget()
+        links = row()
+        links.setContentsMargins(0, 0, 0, 0)
+        self.follow.setLayout(links)
+        for key in ('media','temperature'):
+            b = button(light_engine.MODES[key], lambda checked=False, k=key:self._mode(k))
+            self.styles[key] = b
+            b.setCheckable(True)
+            links.addWidget(b)
+        right.addWidget(self.follow)
+        self.options = QStackedWidget()
+        self.options.setSizePolicy(QSizePolicy.Preferred,QSizePolicy.Maximum)
+        right.addWidget(self.options)
+        manual = QWidget()
+        self.options.addWidget(manual)
+        form = QVBoxLayout(manual)
+        form.setContentsMargins(0,0,0,0)
         self.code = QLineEdit(self.shade)
         self.code.setAccessibleName('六位 RGB 色碼')
         self.code.setMaxLength(32)
         self.code.setPlaceholderText('#62E3CB')
         self.pick = button('選擇顏色…', self._pick)
-        right.addLayout(row(label('燈色'), self.code, self.pick))
+        form.addLayout(row(label('燈色'), self.code, self.pick))
+        self.speed = self._slider(form, '呼吸速度', self.saved.get('speed', 50), '')
+        media = QWidget()
+        self.options.addWidget(media)
+        form = QVBoxLayout(media)
+        form.setContentsMargins(0,0,0,0)
+        self.media_source = QComboBox()
+        self.media_source.setAccessibleName('素材追色來源')
+        self.media_source.addItem('跟隨面板投放  ·  切換成品時更新', True)
+        self.media_source.addItem('目前編輯畫面  ·  使用當下構圖與片段', False)
+        self.media_source.setCurrentIndex(0 if self.engine.picture is not None else 1)
+        form.addWidget(self.media_source)
+        form.addWidget(label('每秒取色 5 次，依本機時間估算影片位置。', 'caption', True))
+        heat = QWidget()
+        self.options.addWidget(heat)
+        form = QVBoxLayout(heat)
+        form.setContentsMargins(0,0,0,0)
+        self.sensor = self._combo('溫度來源','請選擇 CPU 或 GPU')
+        self.query = button('讀取感測器', lambda:self._discover('sensor'))
+        line = row(self.sensor,self.query)
+        line.setStretch(0,1)
+        form.addLayout(line)
+        self.low, self.high = QSpinBox(), QSpinBox()
+        for edit, name, initial in ((self.low,'低溫',40),(self.high,'高溫',80)):
+            edit.setRange(0, 150)
+            edit.setSuffix(' °C')
+            edit.setAccessibleName(name+'色階')
+            edit.setValue(initial)
+        gradient = QFrame()
+        gradient.setMinimumWidth(46)
+        gradient.setFixedHeight(9)
+        gradient.setStyleSheet('border-radius:4px;background:qlineargradient(x1:0,y1:0,x2:1,y2:0,'
+                               'stop:0 #22ccff,stop:0.5 #ffce32,stop:1 #ff4038);')
+        line = row(label('低溫'),self.low,gradient,label('高溫'),self.high)
+        line.setStretch(2,1)
+        form.addLayout(line)
         self.level = self._slider(right, '色彩亮度', self.saved.get('level', 100), '%')
-        self.speed = self._slider(right, '呼吸速度', self.saved.get('speed', 50), '')
         right.addStretch()
-        right.addWidget(label('燈環僅供預覽。調色不會投放素材或調整風扇轉速。', 'caption', True))
+        right.addWidget(label('「僅預覽」只改變左側燈環。所有模式都不調整轉速。', 'caption', True))
         self.notice = label('', 'caption', True)
         self.notice.setMinimumHeight(42)
         self.notice.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -297,16 +373,33 @@ class LightingDialog(QDialog):
         self.apply = button('', self._apply)
         self.apply.setObjectName('action')
         self.apply.setMinimumWidth(128)
-        footer = row(self.notice, self.close_button, self.apply)
+        self.trial = button('僅預覽', lambda:self._native_start(True))
+        self.halt = button('停止連動', lambda:self.engine.stop())
+        self.halt.setObjectName('action')
+        footer = row(self.notice, self.close_button, self.trial, self.apply, self.halt)
         footer.setStretch(0, 1)
         page.addLayout(footer)
         self.code.textChanged.connect(self._update)
         self.level.valueChanged.connect(self._update)
         self.speed.valueChanged.connect(self._update)
         self.zone.currentIndexChanged.connect(self._update)
-        self._source(self.saved.get('zoned', False))
-        if not self.zoned:
-            self._mode(self.saved.get('mode', 'solid'))
+        for field in (self.target,self.sensor,self.media_source):
+            field.currentIndexChanged.connect(self._update)
+        for field in (self.low,self.high):
+            field.valueChanged.connect(self._update)
+        self.engine.changed.connect(self._running)
+        self.engine.updated.connect(self._live)
+        self._source(self.saved.get('backend', 'windows'))
+        self._mode(self.saved.get('mode', 'solid'))
+        self._running()
+
+    @staticmethod
+    def _combo(name, placeholder):
+        box = QComboBox()
+        box.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+        box.setAccessibleName(name)
+        box.setPlaceholderText(placeholder)
+        return box
 
     def _slider(self, box, title, value, suffix):
         widget = QSlider(Qt.Horizontal)
@@ -322,15 +415,30 @@ class LightingDialog(QDialog):
         box.addLayout(row(name, widget, amount))
         return widget
 
-    def _source(self, zoned):
-        self.zoned = zoned
-        self.sources.setCurrentIndex(int(zoned))
-        self.sync.setChecked(not zoned)
-        self.single.setChecked(zoned)
-        self.styles['breathe'].setEnabled(not zoned)
-        self.styles['rainbow'].setEnabled(not zoned)
-        self.effect_hint.setText('單區燈色  ·  需 Direct 模式' if zoned else '同步燈效')
-        self.apply.setText('套用至燈區' if zoned else '套用同步燈效')
+    def _source(self, backend):
+        self.backend = backend
+        self.native = backend in light_engine.BACKENDS
+        self.zoned = backend == 'zone'
+        self.targets = []
+        self.target.clear()
+        self.sources.setCurrentIndex(2 if self.native else int(self.zoned))
+        for key, b in self.routes.items():
+            b.setChecked(key == backend)
+        self.follow.setVisible(self.native)
+        self.trial.setVisible(self.native and not self.engine.active)
+        self.styles['breathe'].setEnabled(not self.zoned)
+        self.styles['rainbow'].setEnabled(not self.zoned)
+        if self.native:
+            self.scope.setText('不用 SignalRGB。套用整個 Windows 燈具，離開圓映前景即停止。'
+                               if backend == 'windows' else
+                               '需 ASUS Lighting Service。會接管所有 Aura 燈具，停止或失敗時可能全部恢復預設。')
+            self.effect_hint.setText('Windows 動態光源  ·  前景控制' if backend == 'windows' else 'Aura  ·  限唯一可辨識的主機板燈條')
+            self.apply.setText('啟用燈效')
+        else:
+            self.effect_hint.setText('單區燈色  ·  需 Direct 模式' if self.zoned else '同步燈效')
+            self.apply.setText('套用至燈區' if self.zoned else '套用同步燈效')
+            if self.mode in ('temperature','media'):
+                self.mode = 'solid'
         self._mode(self.mode if self.styles[self.mode].isEnabled() else 'solid')
 
     def _mode(self, key):
@@ -338,8 +446,10 @@ class LightingDialog(QDialog):
         for name, b in self.styles.items():
             b.setChecked(name == key)
         editable = key in ('solid', 'breathe')
-        for widget in (self.code, self.level, self.pick):
+        self.options.setCurrentIndex({'media':1, 'temperature':2}.get(key,0))
+        for widget in (self.code, self.pick):
             widget.setEnabled(editable)
+        self.level.setEnabled(editable or self.native and key != 'off')
         self.speed.setEnabled(key == 'breathe')
         self._update()
 
@@ -355,6 +465,9 @@ class LightingDialog(QDialog):
         return self.zones[index] if 0 <= index < len(self.zones) else None
 
     def _update(self, *_):
+        if self.engine.active:
+            self._live()
+            return
         raw = self.code.text().strip()
         if not raw.startswith('#'):
             raw = '#' + raw
@@ -363,10 +476,14 @@ class LightingDialog(QDialog):
             self.output = lighting.scaled_color(raw, self.level.value())
             self.valid = True
         except ValueError:
-            self.valid = self.mode in ('rainbow', 'off')
-        display = {'rainbow':'彩虹', 'off':'熄燈'}.get(self.mode, self.output if self.valid else '色碼未完成')
+            self.valid = self.mode not in ('solid', 'breathe')
+        display = light_engine.MODES[self.mode] if self.mode not in ('solid', 'breathe') else (
+            self.output if self.valid else '色碼未完成')
         self.preview_label.setText('燈環預覽   ·   ' + display)
         self.ring.set_style(self.mode, '#000000' if self.mode == 'off' else self.output, self.speed.value())
+        if self.native:
+            self._native_ready()
+            return
         self.detection.setText('已偵測 SignalRGB' if self.signal_ok else '未偵測到')
         self.devices.setEnabled(self.signal_ok)
         target = self._target()
@@ -388,7 +505,114 @@ class LightingDialog(QDialog):
         else:
             self._notify('找不到 SignalRGB 的啟動連結。仍可預覽或切換到 OpenRGB。', 'bad')
 
+    def _native_ready(self):
+        target = self.target.currentData()
+        self.target.setToolTip('<qt>'+escape(target.title)+'</qt>' if target else '')
+        problem = '' if self.valid else '請輸入六位色碼，例如 #62E3CB。'
+        if self.mode == 'temperature':
+            sensor = self.sensor.currentData()
+            problem = sensor.reason if sensor else '請先讀取感測器並選擇溫度來源。'
+            if self.low.value() >= self.high.value():
+                problem = '低溫色階必須小於高溫色階。'
+        if self.mode == 'media':
+            if self.media_source.currentData():
+                if self.engine.picture is None:
+                    problem = '尚無可追色的投放成品。可切換至「目前編輯畫面」。'
+            elif self.preview is None or self.preview.clip is None:
+                problem = '請先在主畫面載入圖片、GIF 或影片。'
+        can_preview = not self.worker and not problem
+        self.trial.setEnabled(can_preview)
+        self.apply.setEnabled(bool(can_preview and target and not target.reason))
+        if not self.worker:
+            if problem or (target and target.reason):
+                self._notify(problem or target.reason, 'bad' if target or not self.valid else 'caption')
+            elif not target:
+                self._notify('讀取並選擇裝置後即可啟用。也能直接按「僅預覽」，不接管燈具。')
+            else:
+                self._notify('按啟用並確認後才會送色。可從這裡或系統匣停止連動。')
+
+    def _discover(self, kind):
+        if self.worker or self.engine.active:
+            return
+        field = self.sensor if kind == 'sensor' else self.target
+        field.clear()
+        self._start(light_engine.Discover(kind, self))
+
+    def _native_start(self, preview=False):
+        if self.worker or self.engine.active or not self.native:
+            return
+        if not (self.trial if preview else self.apply).isEnabled():
+            return
+        follow = self.mode == 'media' and bool(self.media_source.currentData())
+        job = light_engine.Program('preview' if preview else self.backend,
+                None if preview else self.target.currentData(), self.mode,
+                self.shade, self.level.value(), self.speed.value(),
+                self.sensor.currentData() if self.mode == 'temperature' else None,
+                self.low.value(), self.high.value(), follow)
+        if not preview:
+            if not job.target or job.target.reason:
+                return
+            detail = light_engine.MODES[self.mode]
+            if self.mode == 'media':
+                detail += ' · ' + self.media_source.currentText()
+            if self.mode == 'temperature' and job.sensor:
+                detail += f' · {job.sensor.title}  {job.low}–{job.high} °C'
+            if self.mode in ('solid','breathe'):
+                detail += ' · ' + self.output
+            message = f'{job.target.title}\n{detail}\n\n'
+            if self.backend == 'windows':
+                message += ('將接管所選 Windows 燈具的所有燈珠，可能包含多組風扇。'
+                            '切換至其他應用程式後，圓映會停止並交還控制權。')
+            else:
+                message += ('ASUS Aura 會接管全部 Aura 裝置。只對唯一可辨識的主機板燈條送色。'
+                            '即使找不到唯一燈條而中止，釋放時也可能讓所有 Aura 裝置恢復預設燈效。'
+                            '\n請先儲存原效果並退出其他燈控程式。')
+            if not self._confirm(message):
+                return
+        picture = None
+        if self.mode == 'media' and not follow:
+            clip = self.preview.clip
+            if clip is None:
+                self._update()
+                return
+            seconds = max(0., getattr(self.parent(), '_position', 0.)-clip.start)
+            picture = light_engine.Picture(ambient_media.Source.from_clip(clip, self.preview.view),
+                                           monotonic()-seconds)
+        self._remember()
+        try:
+            self.engine.start(job, picture)
+        except RuntimeError as exc:
+            self._notify(str(exc), 'bad')
+
+    def _running(self):
+        active = self.engine.active
+        self.editor.setEnabled(not active)
+        self.ring.setEnabled(not active)
+        for b in (*self.routes.values(), *self.chips):
+            b.setEnabled(not active)
+        self.halt.setVisible(active)
+        self.halt.setEnabled(active and not self.engine.worker.cancel.is_set())
+        self.apply.setVisible(not active)
+        self.trial.setVisible(not active and self.native)
+        if active:
+            self._live()
+        else:
+            if self.engine.error:
+                self.target.clear()
+            self._update()
+            if self.engine.message:
+                self._notify(self.engine.message, 'bad' if self.engine.error else 'caption')
+
+    def _live(self):
+        if self.engine.active:
+            if self.engine.color:
+                self.ring.set_style('solid', self.engine.color, 50)
+                self.preview_label.setText((self.engine.detail+'  '+self.engine.color).strip())
+            self._notify(self.engine.message,'good')
+
     def _choose(self, color):
+        if self.engine.active:
+            return
         self.code.setText(color.upper())
         if self.mode not in ('solid', 'breathe'):
             self._mode('solid')
@@ -415,7 +639,7 @@ class LightingDialog(QDialog):
         layout.addWidget(label('1. 先確認控制器的同步線已接至主機板 5V 三針 ARGB。只有電源或 PWM 轉速線無法接收燈效。', 'caption', True))
         layout.addWidget(label('如需調整接線，先關機並切斷電源。5V ARGB 不可接到 12V 四針 RGB。', 'scope', True))
         layout.addWidget(label('2. 若是 TF120 三入組附的四鍵控制盒，可長按 MODE 三秒切換主機板同步。其他型號請依該款手冊操作。', 'caption', True))
-        layout.addWidget(label('3. 在 SignalRGB 裝置頁選主機板，確認集線器所在的 ARGB 接頭。可用 Pulse Device 辨識通道，再回來套用燈色。', 'caption', True))
+        layout.addWidget(label('3. Windows 11 可先到「個人化 → 動態光源」查看燈具，再回來按「讀取裝置」。主機板未提供 LampArray 時可改試 ASUS Aura。請一次只使用一套燈控。', 'caption', True))
         layout.addWidget(label('共用同一條同步訊號的風扇會一起變色。OpenRGB 分區只適用於可獨立定址的燈區。', 'good', True))
         layout.addWidget(button('知道了', info.accept), 0, Qt.AlignRight)
         info.exec()
@@ -436,18 +660,38 @@ class LightingDialog(QDialog):
 
     def _start(self, worker):
         self.worker = worker
-        for w in (self.body, self.single, self.sync, self.close_button, self.apply):
+        for w in (self.body, *self.routes.values(), self.close_button, self.apply, self.trial):
             w.setEnabled(False)
-        self._notify('正在讀取本機燈區…' if worker.zone is None else '正在核對目標並傳送燈色…')
+        if isinstance(worker, light_engine.Discover):
+            self._notify('正在讀取感測器…' if worker.kind == 'sensor' else '正在讀取裝置，不會套用燈效…')
+        else:
+            self._notify('正在讀取本機燈區…' if worker.zone is None else '正在核對目標並傳送燈色…')
         worker.finished.connect(self._finished)
         worker.start()
 
     def _finished(self):
         worker = self.worker
         self.worker = None
-        for w in (self.body, self.single, self.sync, self.close_button):
+        for w in (self.body, *self.routes.values(), self.close_button):
             w.setEnabled(True)
         worker.deleteLater()
+        if isinstance(worker, light_engine.Discover):
+            field = self.sensor if worker.kind == 'sensor' else self.target
+            field.blockSignals(True)
+            field.clear()
+            for item in worker.targets:
+                field.addItem(item.title, item)
+            field.setCurrentIndex(-1)
+            field.blockSignals(False)
+            self._update()
+            if worker.error:
+                self._notify(worker.error, 'bad')
+            elif not worker.targets:
+                self._notify('未找到相容裝置。請檢查系統支援與設定。', 'bad')
+            else:
+                self._notify('請從清單選擇溫度來源。' if worker.kind == 'sensor'
+                             else '請從清單選擇裝置。尚未接管燈控。','good')
+            return
         if worker.error:
             self.zones = []
             self.zone.clear()
@@ -467,7 +711,7 @@ class LightingDialog(QDialog):
 
     def _remember(self):
         self.saved.update(color=self.shade, level=self.level.value(), speed=self.speed.value(),
-                          mode=self.mode, zoned=self.zoned)
+                          mode=self.mode, zoned=self.zoned, backend=self.backend)
 
     def _confirm(self, text):
         dialog = QMessageBox(QMessageBox.Question, '確認燈效範圍', '', parent=self)
@@ -480,7 +724,10 @@ class LightingDialog(QDialog):
         return dialog.clickedButton() == apply
 
     def _apply(self):
-        if not self.apply.isEnabled() or self.worker:
+        if not self.apply.isEnabled() or self.worker or self.engine.active:
+            return
+        if self.native:
+            self._native_start()
             return
         color = '#000000' if self.mode == 'off' else self.output
         text = self.styles[self.mode].text()
@@ -501,6 +748,8 @@ class LightingDialog(QDialog):
 
     def reject(self):
         if self.worker is None:
+            if self.engine.active and self.engine.worker.program.backend == 'preview':
+                self.engine.stop()
             super().reject()
 
     def closeEvent(self, event):

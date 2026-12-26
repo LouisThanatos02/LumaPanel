@@ -1,3 +1,12 @@
 PySide6-Essentials==6.12.1
 imageio-ffmpeg==0.8.2
 PyInstaller==6.22.3
+winrt-runtime==4.2.1
+winrt-Windows.Devices.Lights==4!10.0.28000.3231
+winrt-Windows.Devices.Enumeration==4!10.0.28000.3231
+winrt-Windows.UI==4!10.0.28000.3231
+winrt-Windows.Foundation==4!10.0.28000.3231
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231
+winrt-Windows.Storage.Streams==4!10.0.28000.3231
+typing_extensions==4.16.0
+pywin32==312

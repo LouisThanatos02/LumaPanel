@@ -22,8 +22,9 @@ from shelf_job import ShelfJob
 from session import Playback, Job
 from monitor import Monitor
 from lighting_ui import LightingDialog
+from light_engine import Controller
 
-VERSION = '1.13'
+VERSION = '1.14'
 
 MINT = '#62e3cb'
 
@@ -162,12 +163,18 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
         self.monitor=Monitor(self,button)
         self.light_dialog=None
         self.light_settings={}
+        self.lights=Controller(self)
+        self.lights.changed.connect(self._lights_changed)
         self.light_action=QAction('風扇 RGB…',self)
         self.light_action.setShortcut('Ctrl+Shift+L')
         self.light_action.triggered.connect(self.open_lights)
         self.addAction(self.light_action)
         self.files.menu().addAction(self.light_action)
         self.tray_menu.insertAction(self.tray_browse,self.light_action)
+        self.lights_stop=QAction('停止連動並釋放燈控',self)
+        self.lights_stop.setEnabled(False)
+        self.lights_stop.triggered.connect(lambda:self.lights.stop())
+        self.tray_menu.insertAction(self.tray_browse,self.lights_stop)
         self.files.menu().addSeparator()
         self.notes_action=self.files.menu().addAction('更新日誌與元件資訊…',self.show_notes)
         self.brand=label('LumaPanel  '+VERSION,'sub')
@@ -264,7 +271,7 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
         if self.quitting:return
         if self.isHidden() or self.isMinimized():self.restore()
         if self.light_dialog is None:
-            self.light_dialog=LightingDialog(self,self.preview,self.light_settings)
+            self.light_dialog=LightingDialog(self,self.preview,self.light_settings,self.lights)
             self.light_dialog.finished.connect(self._lights_closed)
             self.light_dialog.open()
         else:
@@ -273,6 +280,14 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
 
     def _lights_closed(self):
         self.light_dialog=None
+
+    def _lights_changed(self):
+        active=self.lights.active
+        self.lights_stop.setEnabled(active)
+        self.light_button.setText('RGB · 連動中' if active else '風扇 RGB')
+        self.light_button.setToolTip(self.lights.message or '風扇 RGB  ·  Ctrl+Shift+L')
+        if not active and not self.light_dialog and self.lights.message:
+            self.note(self.lights.message,self.lights.error)
 
     def show_notes(self):
         dialog=QDialog(self)
@@ -580,6 +595,7 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
 
     def recovered(self):
         self.monitor.recovered()
+        self.lights.restart_clock()
         self.indicator.setText("●  QiaoSiBo 投放中")
         self.stop.setText("停止並熄屏")
         self.tray_stop.setText("停止並熄屏")
@@ -596,6 +612,15 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
         self.active=name
         self.active_digest=self.job.output_digest
         temporary=self._trial_upload is not None
+        if self.job.task=='shelf_send':
+            track,self.job.light_track=self.job.light_track,None
+            if track:
+                self.lights.cast(track[0],self.active_digest,track[1])
+            else:
+                self.lights.cast()
+        else:
+            output=self.cache.single_out if len(self.items)==1 else self.cache.out
+            self.lights.cast(output,self.active_digest)
         self.finish_render()
         self.stop.setText("停止並熄屏")
         self.tray_stop.setText("停止並熄屏")
@@ -622,6 +647,7 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
 
     def stopped(self,message):
         self.monitor.clear()
+        self.lights.cast()
         self.active=''
         self.active_digest=None
         if self.shelf_dialog is not None:self.shelf_dialog.set_active(None)
@@ -702,6 +728,13 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
                 self.restore()
                 event.ignore()
                 return
+        if self.lights.active:
+            self.lights.stop()
+            if not self.lights.worker.wait(1800):
+                event.ignore()
+                self.lights.changed.connect(self.quit,Qt.SingleShotConnection)
+                return
+        self.lights.cast()
         self.thumbnails.stop()
         self.end_preview()
         if self.tray:self.tray.hide()
@@ -717,9 +750,19 @@ class Window(HistoryUI,PlaylistUI,OutputUI,TransportUI,ReviewUI,DeliveryUI,Folde
 
 if __name__=='__main__':
     app=QApplication(sys.argv)
+    # Import on the GUI thread (STA). Aura workers explicitly initialize their own MTA.
+    try:
+        import pythoncom
+    except ImportError:
+        pass
     app.setStyle('Fusion')
     app.setQuitOnLastWindowClosed(False)
     if len(sys.argv)>2 and sys.argv[1]=='--self-test':
+        # Exercise the frozen projection tables and COM imports without device access.
+        from windows_lights import _api
+        from winrt.windows.foundation.collections import IVector
+        import pythoncom, pywintypes
+        assert _api().color(255,1,2,3).r==1
         import tempfile
         import time
         import sources

@@ -26,6 +26,7 @@ class ShelfJob(Job):
         super().__init__(kind, *args)
         self.entry = args[1] if kind in ('shelf_send', 'shelf_export') else None
         self.output_digest = None
+        self.light_track = None
         self.output_bytes = 0
 
     def run(self):
@@ -84,7 +85,17 @@ class ShelfJob(Job):
             if self.output_bytes != entry.size or out.suffix.lower() != entry.suffix:
                 raise ValueError('收藏成品已變動，請重新收藏。')
             if self.task == 'shelf_send':
-                return self._send(out)
+                result = self._send(out)
+                # Retain only this verified private snapshot, never the user's
+                # original or the entire trial editor. No second file copy.
+                try:
+                    owner = tempfile.TemporaryDirectory(prefix='LumaLight-', ignore_cleanup_errors=True)
+                    path = out.rename(Path(owner.name) / ('source' + entry.suffix))
+                    self.light_track = path, owner
+                except OSError:
+                    # Lighting is optional and must not interrupt a successful cast.
+                    pass
+                return result
 
             def publish():
                 protect_export(library, target)
